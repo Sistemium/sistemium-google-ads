@@ -23,16 +23,18 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: pnpm
           registry-url: https://registry.npmjs.org
+          # No dependency cache in a job that holds an OIDC token: a poisoned
+          # cache would run attacker code next to it.
+          package-manager-cache: false
       - name: The tag names package.json's version, on main
         env:
           TAG: ${{ github.ref_name }}
