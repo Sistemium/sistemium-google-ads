@@ -219,6 +219,8 @@ pnpm build         # lib/
 
 `npm publish` runs the typecheck, the tests and the build first.
 
+A release is a tag `vX.Y.Z` that names `package.json`'s version on `main`. Pushing it runs the Publish workflow, which publishes from GitHub Actions through npm's trusted publishing (OIDC), with provenance: no npm token exists, in the repository, its secrets or anyone's machine.
+
 ## Licence
 
 ISC

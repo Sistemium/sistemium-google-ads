@@ -15,4 +15,5 @@ A Google Ads CLI that a session can use without ever holding the account's key, 
 ## Releasing
 
 - Bump `version` in `package.json` (semver: a changed config field or command is a major), commit, tag `vX.Y.Z`.
-- Pushing, creating a tag and `npm publish` are the owner's yes each time; the npm account and its one-time code are the owner's.
+- Pushing the tag publishes: `.github/workflows/publish.yml` refuses a tag that is not `package.json`'s version on `main`, then `npm publish` runs the typecheck, the tests and the build and publishes through npm's trusted publishing (OIDC), with provenance. Never `npm publish` from a machine, and never add an npm token to the repository or its secrets.
+- Pushing and creating a tag are the owner's yes each time; the npm account, its trusted publisher setting and the `npm` environment on GitHub are the owner's.
