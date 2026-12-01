@@ -1,6 +1,6 @@
 {
   "name": "sistemium-google-ads",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A Google Ads CLI for AI coding sessions that must never hold the key: reports, and changes that are dry runs until the owner approves their code",
   "type": "module",
   "bin": {
