@@ -1,0 +1,18 @@
+# sistemium-google-ads
+
+A Google Ads CLI that a session can use without ever holding the account's key, published to npm as `sistemium-google-ads` and used by repositories through their own `pnpm google-ads` script. The README is the reference: the config's format, the commands, the rules for a session that runs it, and what the code guarantees about the key. Read it before changing anything.
+
+## Working on it
+
+- `pnpm install`, `pnpm typecheck`, `pnpm test` (always `vitest run --maxWorkers=50%`, never more), `pnpm build`.
+- **No test reaches Google or holds a real credential.** The stand-in in `src/test-support.ts` plays the token endpoint and the API on loopback, with a key generated per run. Never run the tests, or anything else here, against a real key, and never read an env file.
+- **`guard.test.ts` is a scan of the sources, and it is the point.** It holds what a behaviour test cannot: three API calls, a mutate only through `checkOperations` and only from `runChange` after the code is compared, one `fetch`, one `Authorization` header, no developer token, no file write, files read only from the config, the env files and the campaign folder, one environment read (the config's `_ENV_FILE` variable, in `bin.ts`), and all output through the redactor. A change that needs the scan loosened needs a reason that the README can state as a guarantee.
+- **`secrecy.test.ts` runs every command through every failure** and fails on a secret or its first 8 characters in stdout, stderr or a thrown error. A new command goes into its `COMMANDS`, a new config field into its config cases.
+- **A new defence is mutation-checked**: break it on purpose, one mutation at a time, and see a test fail.
+- **Behaviour the consuming repositories rely on** (the operations a change builds, and so its code) changes only on purpose, with a version bump that says so: an owner may have approved a dry run's code.
+- The accounts' figures, ids and names never go into this repository, its issues or the package: it is public.
+
+## Releasing
+
+- Bump `version` in `package.json` (semver: a changed config field or command is a major), commit, tag `vX.Y.Z`.
+- Pushing, creating a tag and `npm publish` are the owner's yes each time; the npm account and its one-time code are the owner's.

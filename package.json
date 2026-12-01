@@ -1,0 +1,46 @@
+{
+  "name": "sistemium-google-ads",
+  "version": "1.0.0",
+  "description": "A Google Ads CLI for AI coding sessions that must never hold the key: reports, and changes that are dry runs until the owner approves their code",
+  "type": "module",
+  "bin": {
+    "sistemium-google-ads": "lib/bin.js"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rm -rf lib && tsc -p tsconfig.build.json && chmod +x lib/bin.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --maxWorkers=50%",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "keywords": [
+    "google-ads",
+    "cli",
+    "claude-code"
+  ],
+  "author": "Alexander Levin",
+  "license": "ISC",
+  "repository": "Sistemium/sistemium-google-ads",
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5",
+    "vitest": "^4.0.18"
+  },
+  "packageManager": "pnpm@12.4.1"
+}
