@@ -36,7 +36,10 @@
   ],
   "author": "Alexander Levin",
   "license": "ISC",
-  "repository": "Sistemium/sistemium-google-ads",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sistemium/sistemium-google-ads.git"
+  },
   "devDependencies": {
     "@types/node": "^24",
     "typescript": "^5",
