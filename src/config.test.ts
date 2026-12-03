@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { checkOperations } from './changes.js';
-import { CONFIG_FILE, envFilesFor, parseConfig } from './config.js';
+import { CONFIG_FILE, parseConfig } from './config.js';
+import { envFilesFor } from './config-file.js';
 import {
   CONFIG,
   CUSTOMER_ID,

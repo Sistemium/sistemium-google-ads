@@ -1,5 +1,5 @@
 /**
- * The only error the Google Ads CLI throws on purpose.
+ * The only error this package throws on purpose.
  *
  * Its `message` is written by this CLI, or holds Google's own `message` after a
  * redaction pass, and it carries no `cause`: a cause is where a fetch error

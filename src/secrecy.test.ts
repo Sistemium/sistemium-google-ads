@@ -1,7 +1,7 @@
 /**
  * The service account's key never leaves the process, and the access token
- * leaves it only in an `Authorization` header to the Google Ads API. For every
- * command and every way Google (or the network) can go wrong, nothing the run
+ * leaves it only in an `Authorization` header to the API it was issued for. For
+ * every command of both CLIs and every way Google (or the network) can go wrong, nothing the run
  * exposes holds a secret: not stdout, not stderr, not a thrown error.
  *
  * "Holds a secret" is `leaksIn`: a whole secret or its first 8 characters. A
@@ -16,34 +16,47 @@ import type { ServerResponse } from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   ACCESS_TOKEN,
+  CHANGE_FILE,
   CONVERSIONS_FILE,
   CUSTOMER_ID,
+  DB_SECRET,
+  EDIT_TOKEN,
   FOREIGN_TOKEN,
   PEM_LINES,
   PRIVATE_KEY,
   RAW_KEY,
+  READ_TOKEN,
   SECRETS,
   SPEC_FILE,
   adsFailure,
+  changeText,
   closedPort,
   configText,
+  containerContents,
   envText,
   execute,
+  executeTagManager,
   exposedBy,
   isAds,
+  isTagManager,
   isToken,
   leaksIn,
   sendJson,
-  standardGoogle,
   startStandIn,
+  tagManagerConfigText,
+  tagManagerGoogle,
   type Handler,
   type Result,
   type StandIn,
 } from './test-support.js';
 import { changeCode } from './changes.js';
-import type { CliDeps } from './cli.js';
+import { parseTagManagerConfig } from './tag-manager-config.js';
+import { changeCode as tagManagerCode, planOf } from './tag-manager-plan.js';
+import { parseChangeSpec } from './tag-manager-spec.js';
 
 let standIn: StandIn;
+/** Both APIs as they should answer, with a container of its own for each test. */
+let standardGoogle: Handler;
 
 beforeAll(async () => {
   standIn = await startStandIn();
@@ -53,9 +66,15 @@ afterAll(async () => {
 });
 beforeEach(() => {
   standIn.requests.length = 0;
+  standardGoogle = tagManagerGoogle().handler;
   standIn.setHandler(standardGoogle);
 });
 
+const TAG_MANAGER = 'tag-manager';
+/** The code of the test change, and the change sent for real with it: a draft made, and one of each write. */
+const CHANGE_CODE = tagManagerCode(parseTagManagerConfig(tagManagerConfigText()), planOf(parseChangeSpec(changeText()), containerContents()).operations);
+
+/** Each command, of the Ads CLI or, after `tag-manager`, of the Tag Manager CLI. */
 const COMMANDS: string[][] = [
   ['whoami'],
   ['campaigns'],
@@ -78,31 +97,61 @@ const COMMANDS: string[][] = [
   ['keyword-urls', '--file', SPEC_FILE],
   ['ad-texts', '--file', SPEC_FILE],
   ['pause', '--campaign', '111', '--apply', changeCode([{ campaignOperation: { update: { resourceName: `customers/${CUSTOMER_ID}/campaigns/111`, status: 'PAUSED' }, updateMask: 'status' } }])],
+  [TAG_MANAGER, 'whoami'],
+  [TAG_MANAGER, 'tags'],
+  [TAG_MANAGER, 'tags', '--from', 'live'],
+  [TAG_MANAGER, 'triggers'],
+  [TAG_MANAGER, 'variables', '--from', 'live'],
+  [TAG_MANAGER, 'show', 'tag', 'GA4 view_cart'],
+  [TAG_MANAGER, 'change', '--file', CHANGE_FILE],
+  [TAG_MANAGER, 'change', '--file', CHANGE_FILE, '--apply', CHANGE_CODE],
 ];
 
-/** Every secret at once, the way an echo would carry them. */
-const ECHO = `${ACCESS_TOKEN} ${FOREIGN_TOKEN} ${RAW_KEY} ${PEM_LINES[3]} Bearer ${ACCESS_TOKEN}`;
+/** A way the connection goes wrong, for whichever CLI runs. */
+interface Overrides {
+  readonly port?: number;
+  readonly timeoutMs?: number;
+}
 
-/** `handler` for the Ads API's paths; the token endpoint keeps answering as it should. */
-const onAds = (handler: Handler): Handler => (request, response) => (isAds(request) ? handler(request, response) : standardGoogle(request, response));
-/** `handler` for the token endpoint; the Ads API keeps answering as it should. */
+/** A command of either CLI, run against the stand-in. */
+function run(args: string[], { port, timeoutMs }: Overrides = {}): Promise<Result> {
+  const deps = timeoutMs === undefined ? {} : { timeoutMs };
+  const base = port === undefined ? null : `http://127.0.0.1:${port}`;
+  const token = base === null ? {} : { tokenUrl: `${base}/token` };
+  if (args[0] === TAG_MANAGER) return executeTagManager(standIn, args.slice(1), { ...deps, ...token, ...(base === null ? {} : { tagManagerBase: base }) });
+  return execute(standIn, args, { ...deps, ...token, ...(base === null ? {} : { adsBase: base }) });
+}
+
+/** The token a command's run holds: Google can echo that one, and no other run's. */
+const tokenOf = (args: readonly string[]): string => (args[0] !== TAG_MANAGER ? ACCESS_TOKEN : args.includes('--apply') ? EDIT_TOKEN : READ_TOKEN);
+/** Every secret of a run at once, the way an echo would carry them. */
+const echoOf = (args: readonly string[]): string => `${tokenOf(args)} ${FOREIGN_TOKEN} ${RAW_KEY} ${PEM_LINES[3]} Bearer ${tokenOf(args)}`;
+
+/** Either API's paths. */
+const isApi = (request: Parameters<Handler>[0]): boolean => isAds(request) || isTagManager(request);
+/** `handler` for the APIs' paths; the token endpoint keeps answering as it should. */
+const onApi = (handler: Handler): Handler => (request, response) => (isApi(request) ? handler(request, response) : standardGoogle(request, response));
+/** `handler` for the token endpoint; the APIs keep answering as they should. */
 const onToken = (handler: Handler): Handler => (request, response) => (isToken(request) ? handler(request, response) : standardGoogle(request, response));
 
-/** Every Ads call is refused with `message` in Google's envelope, in both of its message fields. */
+/** Every API call is refused with `message` in Google's envelope, in every one of its message fields. */
 const refusing = (message: string): Handler =>
-  onAds((_request, response) => {
+  onApi((request, response) => {
+    if (isTagManager(request)) return sendJson(response, 400, { error: { code: 400, message, status: 'INVALID_ARGUMENT', errors: [{ message, reason: message, domain: 'global' }], details: [{ reason: message }] } });
     const body = adsFailure(400, 'INVALID_ARGUMENT', 'requestError', 'BAD_RESOURCE_ID', message) as { error: Record<string, unknown> };
     body.error.message = message;
     sendJson(response, 400, body);
   });
 
 /** A successful answer whose printable text fields all carry every secret. */
-const echoingInSuccess: Handler = (request, response) => {
+const echoingInSuccess = (args: readonly string[]): Handler => (request, response) => {
   const finish = response.end.bind(response) as (chunk?: unknown) => ServerResponse;
   response.end = ((chunk?: unknown) => {
-    if (!isAds(request) || typeof chunk !== 'string') return finish(chunk);
+    if (!isApi(request) || typeof chunk !== 'string') return finish(chunk);
+    // A draft is found by its name, and what `show` prints too: there the names stay, and all the rest carries the secrets.
+    const fields = isTagManager(request) ? (request.path.endsWith('/workspaces') ? [] : args.includes('show') ? ['value', 'notes'] : ['name', 'value', 'notes']) : ['descriptiveName', 'name', 'searchTerm', 'text', 'topic', 'eventSnippet', 'finalUrls'];
     const decorate = (value: unknown, key = ''): unknown => {
-      if (typeof value === 'string' && ['descriptiveName', 'name', 'searchTerm', 'text', 'topic', 'eventSnippet', 'finalUrls'].includes(key)) return `${value} ${ECHO}`;
+      if (typeof value === 'string' && fields.includes(key)) return `${value} ${echoOf(args)}`;
       if (Array.isArray(value)) return value.map((inner) => decorate(inner, key));
       if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([inner, v]) => [inner, decorate(v, inner)]));
       return value;
@@ -114,8 +163,8 @@ const echoingInSuccess: Handler = (request, response) => {
 
 interface Scenario {
   readonly name: string;
-  readonly handler?: () => Handler;
-  readonly overrides?: () => Promise<Partial<CliDeps>>;
+  readonly handler?: (args: readonly string[]) => Handler;
+  readonly overrides?: () => Promise<Overrides>;
   /** Strings, beyond the secrets, that must not appear anywhere. */
   readonly alsoMustNotAppear?: readonly string[];
   readonly fails: boolean;
@@ -126,11 +175,11 @@ interface Scenario {
 }
 
 /** Commands that find the account's things by the names their file gives. */
-const BY_NAME: ReadonlySet<string> = new Set(['keyword-urls', 'ad-texts']);
+const BY_NAME: ReadonlySet<string> = new Set(['keyword-urls', 'ad-texts', 'change']);
 
 const SCENARIOS: Scenario[] = [
-  { name: 'success, with every secret echoed in the text fields Google returns', handler: () => echoingInSuccess, fails: false, echoesNames: true },
-  { name: 'a refusal that echoes the access token', handler: () => refusing(`Token ${ACCESS_TOKEN} is not valid here`), fails: true, redactedMessage: true },
+  { name: 'success, with every secret echoed in the text fields Google returns', handler: echoingInSuccess, fails: false, echoesNames: true },
+  { name: 'a refusal that echoes the access token', handler: (args) => refusing(`Token ${tokenOf(args)} is not valid here`), fails: true, redactedMessage: true },
   { name: 'a refusal that echoes a Google token the process never held', handler: () => refusing(`Token ${FOREIGN_TOKEN} expired`), fails: true, redactedMessage: true },
   { name: 'a refusal that echoes the key as .env holds it', handler: () => refusing(`Key ${RAW_KEY} rejected`), fails: true, redactedMessage: true },
   { name: 'a refusal that echoes one line of the private key', handler: () => refusing(`Key line ${PEM_LINES[5]} rejected`), fails: true, redactedMessage: true },
@@ -174,13 +223,13 @@ const SCENARIOS: Scenario[] = [
   },
   {
     name: 'a token endpoint that refuses while echoing the token it would have issued',
-    handler: () => onToken((_request, response) => sendJson(response, 400, { error: 'invalid_grant', access_token: ACCESS_TOKEN, error_description: `Not issuing ${ACCESS_TOKEN}` })),
+    handler: (args) => onToken((_request, response) => sendJson(response, 400, { error: 'invalid_grant', access_token: tokenOf(args), error_description: `Not issuing ${tokenOf(args)}` })),
     fails: true,
     redactedMessage: true,
   },
   {
-    name: 'an Ads answer that is not JSON and starts with the token',
-    handler: () => onAds((_request, response) => void response.writeHead(200, { 'content-type': 'text/plain' }).end(`${ACCESS_TOKEN} is the token ${ECHO}`)),
+    name: 'an API answer that is not JSON and starts with the token',
+    handler: (args) => onApi((_request, response) => void response.writeHead(200, { 'content-type': 'text/plain' }).end(`${tokenOf(args)} is the token ${echoOf(args)}`)),
     fails: true,
   },
   {
@@ -190,29 +239,28 @@ const SCENARIOS: Scenario[] = [
   },
   {
     name: 'a gateway error page that quotes the secrets',
-    handler: () => onAds((_request, response) => void response.writeHead(502, { 'content-type': 'text/html' }).end(`<html>${ECHO} Bad gateway</html>`)),
+    handler: (args) => onApi((_request, response) => void response.writeHead(502, { 'content-type': 'text/html' }).end(`<html>${echoOf(args)} Bad gateway</html>`)),
     fails: true,
   },
   {
     name: 'a connection that is refused',
-    overrides: async () => {
-      const port = await closedPort();
-      return { adsBase: `http://127.0.0.1:${port}`, tokenUrl: `http://127.0.0.1:${port}/token` };
-    },
+    overrides: async () => ({ port: await closedPort() }),
     fails: true,
   },
-  { name: 'a Google that never answers', handler: () => onAds(() => undefined), overrides: async () => ({ timeoutMs: 150 }), fails: true },
-  { name: 'a connection cut mid-request', handler: () => onAds((_request, response) => response.destroy()), fails: true },
+  { name: 'a Google that never answers', handler: () => onApi(() => undefined), overrides: async () => ({ timeoutMs: 150 }), fails: true },
+  { name: 'a connection cut mid-request', handler: () => onApi((_request, response) => response.destroy()), fails: true },
 ];
 
 function assertNothingLeaked(result: Result, scenario: Scenario): void {
   expect(result.thrown).toBeNull();
   const secrets = [...SECRETS, ...standIn.assertions(), ...(scenario.alsoMustNotAppear ?? [])];
   expect(leaksIn(exposedBy(result), secrets)).toEqual([]);
-  // Wherever the access token travelled, it travelled in the header, and only to the Ads API.
+  // Wherever an access token travelled, it travelled in the header, and only to the API it was issued for.
   for (const request of standIn.requests) {
     const rest = [request.url, request.body, ...Object.entries(request.headers).filter(([name]) => name !== 'authorization').map(([, value]) => String(value))].join('\n');
-    expect(leaksIn(rest, [ACCESS_TOKEN, RAW_KEY, ...PEM_LINES])).toEqual([]);
+    expect(leaksIn(rest, [ACCESS_TOKEN, READ_TOKEN, EDIT_TOKEN, RAW_KEY, ...PEM_LINES])).toEqual([]);
+    if (isAds(request)) expect(request.headers.authorization).toBe(`Bearer ${ACCESS_TOKEN}`);
+    if (isTagManager(request)) expect([`Bearer ${READ_TOKEN}`, `Bearer ${EDIT_TOKEN}`]).toContain(request.headers.authorization);
     if (isToken(request)) expect(request.headers.authorization).toBeUndefined();
     // The assertion goes in the token request's body and nowhere else.
     if (!isToken(request)) expect(leaksIn([request.url, request.body, JSON.stringify(request.headers)].join('\n'), standIn.assertions())).toEqual([]);
@@ -222,17 +270,51 @@ function assertNothingLeaked(result: Result, scenario: Scenario): void {
 
 describe.each(SCENARIOS)('$name', (scenario) => {
   it.each(COMMANDS)('%s leaks nothing', async (...args) => {
-    if (scenario.handler) standIn.setHandler(scenario.handler());
-    const overrides = scenario.overrides ? await scenario.overrides() : {};
-    const result = await execute(standIn, args, overrides);
+    if (scenario.handler) standIn.setHandler(scenario.handler(args));
+    const result = await run(args, await scenario.overrides?.());
 
     assertNothingLeaked(result, scenario);
     // Looked up by a name that no longer matches, the campaign is not found: a refusal, which leaks nothing either.
-    const fails = scenario.fails || (scenario.echoesNames === true && BY_NAME.has(args[0] ?? ''));
+    const fails = scenario.fails || (scenario.echoesNames === true && args.some((arg) => BY_NAME.has(arg)));
     expect(result.code).toBe(fails ? 1 : 0);
     if (scenario.redactedMessage) expect(result.stderr).toContain('[REDACTED]');
     if (fails) expect(result.stderr).toMatch(/^error: [A-Z_]+:/);
     else expect(result.stdout).toContain('[REDACTED]');
+  });
+});
+
+describe('an --apply of the Tag Manager CLI whose writes are the problem', () => {
+  const APPLY = [TAG_MANAGER, 'change', '--file', CHANGE_FILE, '--apply', CHANGE_CODE];
+  const onWrite = (handler: Handler): Handler => (request, response) => (isTagManager(request) && request.method !== 'GET' && !request.path.endsWith('/workspaces') ? handler(request, response) : standardGoogle(request, response));
+
+  it.each<[string, () => Handler, boolean]>([
+    ['made as they should be', () => standardGoogle, false],
+    ['refused with every secret echoed', () => onWrite(refusing(echoOf(APPLY))), true],
+    ['answered with something that is not JSON', () => onWrite((_request, response) => void response.writeHead(200).end(echoOf(APPLY))), true],
+    ['cut', () => onWrite((_request, response) => response.destroy()), true],
+    ['answered with every secret in the place of an id', () => onWrite((_request, response) => sendJson(response, 200, { triggerId: echoOf(APPLY), tagId: echoOf(APPLY) })), true],
+  ])('%s: leaks nothing', async (name, handler, fails) => {
+    standIn.setHandler(handler());
+    const result = await run(APPLY);
+    assertNothingLeaked(result, { name, fails });
+    expect(result.code).toBe(fails ? 1 : 0);
+    expect(standIn.requests.filter((request) => isTagManager(request) && request.method !== 'GET').length).toBeGreaterThan(1);
+  });
+});
+
+describe('an error nobody threw on purpose', () => {
+  it.each([
+    ['the Ads CLI', (deps: { readText: (path: string) => string | null }) => execute(standIn, ['create-campaign', '--file', SPEC_FILE], deps), configText()],
+    ['the Tag Manager CLI', (deps: { readText: (path: string) => string | null }) => executeTagManager(standIn, ['change', '--file', CHANGE_FILE], deps), tagManagerConfigText()],
+  ])('%s reports it by its class alone', async (_name, start, config) => {
+    const result = await start({
+      readText: (path) => {
+        if (path.endsWith('.config.json')) return config;
+        if (path.endsWith('.env')) return envText();
+        throw new RangeError(`cannot read ${path}: ${DB_SECRET}`);
+      },
+    });
+    expect(result).toMatchObject({ code: 1, stdout: '', thrown: null, stderr: 'error: INTERNAL: an unexpected RangeError was raised; its message is withheld on purpose.' });
   });
 });
 
@@ -244,6 +326,17 @@ describe('an environment file that is itself the problem', () => {
     ['a key whose PEM is cut short', `GOOGLE_ADS_SERVICE_ACCOUNT_KEY=${Buffer.from(JSON.stringify({ type: 'service_account', client_email: 'a@b.iam.gserviceaccount.com', private_key: PRIVATE_KEY.slice(0, 600) })).toString('base64')}\nGOOGLE_ADS_CUSTOMER_ID=1234567890\n`],
   ])('%s: refused, nothing sent, nothing quoted', async (_name, env) => {
     const result = await execute(standIn, ['whoami'], { env });
+    expect(result.thrown).toBeNull();
+    expect(result.code).toBe(1);
+    expect(leaksIn(exposedBy(result), [...SECRETS, RAW_KEY.slice(0, 900)])).toEqual([]);
+    expect(standIn.requests).toEqual([]);
+  });
+
+  it.each([
+    ['a key cut short', `GOOGLE_ADS_SERVICE_ACCOUNT_KEY=${RAW_KEY.slice(0, 900)}\n`],
+    ['the PEM in the key\'s place', `GOOGLE_ADS_SERVICE_ACCOUNT_KEY=${PEM_LINES.join('')}\n`],
+  ])('%s, to the Tag Manager CLI: refused, nothing sent, nothing quoted', async (_name, env) => {
+    const result = await executeTagManager(standIn, ['whoami'], { env });
     expect(result.thrown).toBeNull();
     expect(result.code).toBe(1);
     expect(leaksIn(exposedBy(result), [...SECRETS, RAW_KEY.slice(0, 900)])).toEqual([]);
@@ -270,5 +363,43 @@ describe('a config file that is itself the problem', () => {
     expect(result.stderr).toMatch(/^error: CONFIG_INVALID:/);
     expect(leaksIn(exposedBy(result))).toEqual([]);
     expect(standIn.requests).toEqual([]);
+  });
+
+  it.each([
+    ['the key as the container', { container: RAW_KEY }],
+    ['the key as the workspace', { workspace: RAW_KEY }],
+    ['a line of the private key as the workspace', { workspace: PEM_LINES[2]! }],
+    ['the key as the change folder', { changeDir: RAW_KEY }],
+    ['the key as the env file', { envFile: RAW_KEY }],
+    ['the key as the override variable', { envFileVariable: RAW_KEY }],
+    ['the key as a field\'s name', { [RAW_KEY]: 1 }],
+  ])('%s, to the Tag Manager CLI: refused, nothing sent, nothing quoted', async (_name, overrides) => {
+    for (const args of [['whoami'], ['--help']]) {
+      const result = await executeTagManager(standIn, args, { config: tagManagerConfigText(overrides) });
+      expect(result.thrown).toBeNull();
+      // The usage is printed all the same, without a word of the config.
+      expect(result.code).toBe(args[0] === '--help' ? 0 : 1);
+      if (args[0] !== '--help') expect(result.stderr).toMatch(/^error: CONFIG_INVALID:/);
+      expect(leaksIn(exposedBy(result))).toEqual([]);
+      expect(standIn.requests).toEqual([]);
+    }
+  });
+});
+
+describe('a change file that is itself the problem', () => {
+  it.each([
+    ['the key itself', RAW_KEY],
+    ['the env file pasted in its place', envText()],
+    ['the key as a field\'s name', changeText({ [RAW_KEY]: 1 })],
+    ['the key as a trigger\'s event', changeText({ triggers: [{ name: 'x', customEvent: RAW_KEY }] })],
+    ['the key as an event parameter', changeText({ changes: [{ tag: 'GA4 view_cart', addParameters: { a: RAW_KEY } }] })],
+    ['the key as a tag\'s name', changeText({ changes: [{ tag: RAW_KEY, addTriggers: ['Form sent'] }] })],
+    ['a line of the private key as a tag\'s name', changeText({ changes: [{ tag: PEM_LINES[3], addTriggers: ['Form sent'] }] })],
+  ])('%s: no write is sent, nothing is quoted', async (_name, text) => {
+    const result = await executeTagManager(standIn, ['change', '--file', CHANGE_FILE], { files: { [CHANGE_FILE]: text } });
+    expect(result.thrown).toBeNull();
+    expect(result.code).toBe(1);
+    expect(leaksIn(exposedBy(result), [...SECRETS, ...standIn.assertions()])).toEqual([]);
+    for (const request of standIn.requests.filter(isTagManager)) expect(request.method).toBe('GET');
   });
 });

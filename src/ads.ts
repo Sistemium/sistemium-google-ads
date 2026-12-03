@@ -45,7 +45,7 @@ const FIELD_NAME = /^[a-z][a-z0-9_]{0,60}$/;
 const RESOURCE_NAME = /^customers\/\d{10}\/[A-Za-z]{2,40}\/[A-Za-z0-9~_-]{1,120}$/;
 
 export interface AdsClientOptions {
-  readonly tokens: TokenSource;
+  readonly tokens: TokenSource<'ads'>;
   readonly customerId: string;
   readonly loginCustomerId: string | null;
   /** The config's site and limits, which `checkOperations` holds every change to. */
@@ -148,8 +148,7 @@ export class AdsClient {
   }
 
   private async send(method: 'GET' | 'POST', path: string, body: Record<string, unknown> | null): Promise<Json> {
-    const token = await this.options.tokens.accessToken();
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    const headers: Record<string, string> = { ...(await this.options.tokens.authorization()), Accept: 'application/json' };
     if (body !== null) headers['Content-Type'] = 'application/json';
     if (this.options.loginCustomerId !== null) headers['login-customer-id'] = this.options.loginCustomerId;
     const url = `${this.options.baseUrl ?? ADS_BASE}/${ADS_VERSION}${path}`;

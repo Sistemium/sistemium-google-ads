@@ -5,12 +5,14 @@ import { TokenSource } from './auth.js';
 import { adTextsOf, campaignOperations, campaignSummary, keywordUrl, parseCampaignSpec, quoted, specPath, type AdText, type CampaignSpec, type MatchType } from './campaign-spec.js';
 import { conversionOperations, conversionSummary, parseConversionSpec } from './conversion-spec.js';
 import { AD_TEXTS_MASK, amountText, CEILING_MASK, centsOf, centsText, changeCode, microsOf, type Operation } from './changes.js';
-import { CONFIG_FILE, envFilesFor, loadConfig, type Config } from './config.js';
-import { formatCustomerId, loadSettings } from './credentials.js';
-import { EXIT_OK, EXIT_REFUSED, EXIT_USAGE, GoogleAdsCliError } from './errors.js';
+import { field, runRedacted, table, usageError, yesNo, type HostDeps } from './cli-common.js';
+import { CONFIG_FILE, loadConfig, type Config } from './config.js';
+import { envFilesFor } from './config-file.js';
+import { formatCustomerId, loadSettings, teachKey } from './credentials.js';
+import { EXIT_OK, EXIT_USAGE, GoogleAdsCliError } from './errors.js';
 import { asArray, asRecord, asString, type Json } from './http.js';
 import { conversions, dayIn, duringPeriod, money, numberOf, percent, resolvePeriod, whole, type Period } from './period.js';
-import { createRedactor, foreignText, type Redactor } from './redact.js';
+import { foreignText, type Redactor } from './redact.js';
 
 /**
  * `pnpm google-ads <command>`: read and change a Google Ads account from a
@@ -33,21 +35,7 @@ import { createRedactor, foreignText, type Redactor } from './redact.js';
  * error from outside is passed through, and there is no verbose or debug flag.
  */
 
-export interface CliDeps {
-  /** The arguments after the script name. */
-  readonly args: readonly string[];
-  readonly out: (text: string) => void;
-  readonly err: (text: string) => void;
-  readonly now: () => Date;
-  /** Null when the file does not exist. */
-  readonly readText: (path: string) => string | null;
-  /** The repository's root, where the CLI runs: it holds the config, the env file and the campaign files' folder. */
-  readonly repoRoot: string;
-  /** The value of the config's override variable (`envFileVariable`), or undefined. Asked once, for that one name. */
-  readonly envFileOverride: (name: string) => string | undefined;
-  /** The shared git directory (`<main checkout>/.git` in a worktree), or null outside git. */
-  readonly gitCommonDir: () => string | null;
-  readonly fetchImpl: typeof fetch;
+export interface CliDeps extends HostDeps {
   /** Tests only. */
   readonly adsBase?: string;
   readonly tokenUrl?: string;
@@ -201,10 +189,6 @@ interface Context {
   readonly say: (text: string) => void;
 }
 
-function usageError(message: string): GoogleAdsCliError {
-  return new GoogleAdsCliError('USAGE', message);
-}
-
 // --- reading what the API sent ----------------------------------------------------
 
 /** `row.a.b.c`, or undefined. */
@@ -234,28 +218,6 @@ function textAt(ctx: Context, row: Json, path: string, maxChars = NAME_CHARS): s
   const text = foreignText(ctx.redactor, value, maxChars + 1);
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
-
-// --- printing ----------------------------------------------------------------------
-
-/** Rows as a table: every column padded to its widest cell, the last one left free. */
-function table(headers: readonly string[], rows: ReadonlyArray<readonly string[]>, rightAligned: ReadonlySet<number> = new Set()): string[] {
-  const widths = headers.map((header, column) => Math.max(header.length, ...rows.map((row) => (row[column] ?? '').length)));
-  const line = (cells: readonly string[]): string =>
-    cells
-      .map((cell, column) => {
-        if (column === cells.length - 1) return cell;
-        return rightAligned.has(column) ? cell.padStart(widths[column]!) : cell.padEnd(widths[column]!);
-      })
-      .join('  ')
-      .trimEnd();
-  return [line(headers), ...rows.map(line)];
-}
-
-function field(label: string, value: string): string {
-  return `${label.padEnd(16)} ${value}`;
-}
-
-const yesNo = (value: boolean): string => (value ? 'yes' : 'no');
 
 // --- the account ---------------------------------------------------------------------
 
@@ -1166,17 +1128,8 @@ function checkFlags(command: string, positionals: readonly string[], flags: Flag
   }
 }
 
-function safeClassName(error: unknown): string {
-  const name = error instanceof Error ? error.constructor.name : typeof error;
-  return /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(name) ? name : 'error';
-}
-
-export async function runCli(deps: CliDeps): Promise<number> {
-  const redactor = createRedactor();
-  const out = (text: string): void => deps.out(redactor.redact(text));
-  const err = (text: string): void => deps.err(redactor.redact(text));
-
-  try {
+export function runCli(deps: CliDeps): Promise<number> {
+  return runRedacted(deps, async ({ redactor, out, err }) => {
     const { command, positionals, flags, help } = parseFlags(deps.args);
     if (help || command === undefined) {
       // The usage names the config's folder and limits, and is printed all the same where the config cannot be read.
@@ -1194,12 +1147,10 @@ export async function runCli(deps: CliDeps): Promise<number> {
     const config = loadConfig(deps.readText, deps.repoRoot);
     const envFiles = envFilesFor(config, deps.repoRoot, deps.envFileOverride(config.envFileVariable), deps.gitCommonDir);
     const settings = loadSettings(envFiles, deps.readText, config);
-    redactor.addSecret(settings.rawKey);
-    redactor.addSecret(settings.key.privateKey);
-    // Each line of the PEM's body too: a key quoted in part is a leak all the same.
-    for (const line of settings.key.privateKey.split(/\r?\n/)) if (!line.startsWith('-----')) redactor.addSecret(line.trim());
+    teachKey(redactor, settings);
     const tokens = new TokenSource({
       key: settings.key,
+      access: 'ads',
       redactor,
       now: deps.now,
       fetchImpl: deps.fetchImpl,
@@ -1286,14 +1237,5 @@ export async function runCli(deps: CliDeps): Promise<number> {
         break;
     }
     return EXIT_OK;
-  } catch (error) {
-    if (error instanceof GoogleAdsCliError) {
-      err(`error: ${error.code}: ${error.message}`);
-      if (error.hint !== null) err(`hint: ${error.hint}`);
-      return error.code === 'USAGE' ? EXIT_USAGE : EXIT_REFUSED;
-    }
-    // Not the message and not the stack: either may hold what the request held.
-    err(`error: INTERNAL: an unexpected ${safeClassName(error)} was raised; its message is withheld on purpose.`);
-    return EXIT_REFUSED;
-  }
+  });
 }

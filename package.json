@@ -1,10 +1,11 @@
 {
   "name": "sistemium-google-ads",
-  "version": "1.0.1",
-  "description": "A Google Ads CLI for AI coding sessions that must never hold the key: reports, and changes that are dry runs until the owner approves their code",
+  "version": "1.1.0",
+  "description": "A Google Ads CLI and a Google Tag Manager CLI for AI coding sessions that must never hold the key: reports, and changes that are dry runs until the owner approves their code",
   "type": "module",
   "bin": {
-    "sistemium-google-ads": "lib/bin.js"
+    "sistemium-google-ads": "lib/bin.js",
+    "sistemium-tag-manager": "lib/tag-manager-bin.js"
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -24,13 +25,14 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "rm -rf lib && tsc -p tsconfig.build.json && chmod +x lib/bin.js",
+    "build": "rm -rf lib && tsc -p tsconfig.build.json && chmod +x lib/bin.js lib/tag-manager-bin.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --maxWorkers=50%",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "keywords": [
     "google-ads",
+    "google-tag-manager",
     "cli",
     "claude-code"
   ],

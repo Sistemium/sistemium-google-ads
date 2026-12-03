@@ -1,6 +1,5 @@
 /**
- * The one place that decides what a secret looks like in text, for the Google
- * Ads CLI.
+ * The one place that decides what a secret looks like in text.
  *
  * Everything the CLI prints or throws passes through a `Redactor`, and it keeps
  * no other way out. Redaction is the last line of defence, not the first: the
@@ -91,4 +90,20 @@ export function oneLine(text: string): string {
  */
 export function foreignText(redactor: Redactor, text: string, maxChars: number): string {
   return oneLine(redactor.redact(text)).slice(0, maxChars);
+}
+
+/**
+ * A value from the other side as indented JSON, whole: every string in it, keys
+ * included, is redacted before it is put into JSON, whose escapes could hide a
+ * secret from its exact value. JSON escapes the control characters up to 0x1f
+ * itself; the ones above become spaces.
+ */
+export function foreignJson(redactor: Redactor, value: unknown): string {
+  const clean = (inner: unknown): unknown => {
+    if (typeof inner === 'string') return redactor.redact(inner);
+    if (Array.isArray(inner)) return inner.map(clean);
+    if (typeof inner === 'object' && inner !== null) return Object.fromEntries(Object.entries(inner).map(([key, field]) => [redactor.redact(key), clean(field)]));
+    return inner;
+  };
+  return JSON.stringify(clean(value), null, 2).replace(/[\u007f-\u009f]/g, ' ');
 }

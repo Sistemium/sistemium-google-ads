@@ -1,10 +1,13 @@
 import { createPrivateKey } from 'node:crypto';
 import type { ServiceAccountKey } from './auth.js';
+import type { EnvFileNames } from './config-file.js';
 import { GoogleAdsCliError } from './errors.js';
+import type { Redactor } from './redact.js';
 
 /**
- * Where the Google Ads CLI gets its settings: the env file the repository's
- * config names (`envFile`), at its root.
+ * Where the CLIs get their settings: the env file the repository's config
+ * names (`envFile`), at its root. The Ads CLI reads three variables, the Tag
+ * Manager CLI the key alone.
  *
  * Not through `dotenv/config` or `process.loadEnvFile`: both put every
  * variable of the file into `process.env`, and the file also holds the
@@ -23,10 +26,13 @@ export const LOGIN_CUSTOMER_VARIABLE = 'GOOGLE_ADS_LOGIN_CUSTOMER_ID';
 
 export const VARIABLES = [KEY_VARIABLE, CUSTOMER_VARIABLE, LOGIN_CUSTOMER_VARIABLE] as const;
 
-export interface Settings {
+export interface KeySettings {
   readonly key: ServiceAccountKey;
   /** The raw value as the file holds it, so the redactor can be taught it too. */
   readonly rawKey: string;
+}
+
+export interface Settings extends KeySettings {
   /** Ten digits. */
   readonly customerId: string;
   readonly loginCustomerId: string | null;
@@ -106,16 +112,20 @@ export function parseServiceAccountKey(raw: string): ServiceAccountKey {
   return { clientEmail, privateKey };
 }
 
+/** The redactor taught the key every way it may be quoted: as the file holds it, the PEM, and each line of the PEM's body. */
+export function teachKey(redactor: Redactor, settings: KeySettings): void {
+  redactor.addSecret(settings.rawKey);
+  redactor.addSecret(settings.key.privateKey);
+  // Each line of the PEM's body too: a key quoted in part is a leak all the same.
+  for (const line of settings.key.privateKey.split(/\r?\n/)) if (!line.startsWith('-----')) redactor.addSecret(line.trim());
+}
+
 /**
- * The settings from the first file that defines each variable, in the order
+ * The values of `names` from the first file that defines each, in the order
  * given. `readText` answers null for a file that does not exist; any other
  * read failure is reported without the system's message.
  */
-export function loadSettings(
-  envFiles: readonly string[],
-  readText: (path: string) => string | null,
-  where: { readonly envFile: string; readonly envFileVariable: string },
-): Settings {
+function readVariables(envFiles: readonly string[], readText: (path: string) => string | null, where: EnvFileNames, names: readonly string[], needed: string): Map<string, string> {
   const values = new Map<string, string>();
   let found = 0;
   for (const path of envFiles) {
@@ -127,7 +137,7 @@ export function loadSettings(
     }
     if (text === null) continue;
     found += 1;
-    for (const [key, value] of parseEnvValues(text, VARIABLES)) {
+    for (const [key, value] of parseEnvValues(text, names)) {
       if (!values.has(key) && value !== '') values.set(key, value);
     }
   }
@@ -135,12 +145,28 @@ export function loadSettings(
     throw new GoogleAdsCliError(
       'ENV_FILE_NOT_FOUND',
       'No environment file was found.',
-      `The repo-root ${where.envFile} (or the one file ${where.envFileVariable} names) must define ${KEY_VARIABLE} and ${CUSTOMER_VARIABLE}.`,
+      `The repo-root ${where.envFile} (or the one file ${where.envFileVariable} names) must define ${needed}.`,
     );
   }
+  return values;
+}
 
+function rawKeyOf(values: ReadonlyMap<string, string>): string {
   const rawKey = values.get(KEY_VARIABLE);
   if (!rawKey) throw new GoogleAdsCliError('MISSING_CREDENTIALS', `${KEY_VARIABLE} is not set in the environment file.`, 'The owner creates the service account and its key.');
+  return rawKey;
+}
+
+/** The Tag Manager CLI's settings: the key, and no other variable is read. */
+export function loadKey(envFiles: readonly string[], readText: (path: string) => string | null, where: EnvFileNames): KeySettings {
+  const rawKey = rawKeyOf(readVariables(envFiles, readText, where, [KEY_VARIABLE], KEY_VARIABLE));
+  return { key: parseServiceAccountKey(rawKey), rawKey };
+}
+
+/** The Ads CLI's settings: the key and the account. */
+export function loadSettings(envFiles: readonly string[], readText: (path: string) => string | null, where: EnvFileNames): Settings {
+  const values = readVariables(envFiles, readText, where, VARIABLES, `${KEY_VARIABLE} and ${CUSTOMER_VARIABLE}`);
+  const rawKey = rawKeyOf(values);
   const rawCustomer = values.get(CUSTOMER_VARIABLE);
   if (!rawCustomer) throw new GoogleAdsCliError('MISSING_CREDENTIALS', `${CUSTOMER_VARIABLE} is not set in the environment file.`, 'It is the Ads account\'s number, shown at the top of the Google Ads screen.');
   // Never echo a value: a key pasted into the wrong variable would be printed by a message that showed it.

@@ -5,6 +5,7 @@ import {
   CLIENT_EMAIL,
   CUSTOMER_ID,
   MANAGER_ID,
+  accessOf,
   adsFailure,
   assertionIsValid,
   envText,
@@ -62,6 +63,7 @@ describe('every command', () => {
     expect(tokens).toHaveLength(1);
     expect(tokens[0]!.headers.authorization).toBeUndefined();
     expect(assertionIsValid(standIn.assertions()[0]!)).toBe(true);
+    expect(accessOf(standIn.assertions()[0]!)).toBe('ads');
   });
 
   it('sends login-customer-id when the account is reached through a manager', async () => {

@@ -1,6 +1,6 @@
 /**
- * A stand-in for Google's token endpoint and the Google Ads API on loopback,
- * and a way to run the Google Ads CLI against it. No test reaches Google, and
+ * A stand-in for Google's token endpoint, the Google Ads API and the Tag Manager
+ * API on loopback, and a way to run each CLI against it. No test reaches Google, and
  * none holds a real credential: the service account's key is generated for the
  * run, and every token here is made up.
  *
@@ -17,14 +17,21 @@ import { createVerify, generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ADS_VERSION } from './ads.js';
-import { ADS_SCOPE, TOKEN_URL } from './auth.js';
+import { SCOPES, TOKEN_URL, type Access } from './auth.js';
 import { runCli, type CliDeps } from './cli.js';
 import { CONFIG_FILE, parseConfig, type Config } from './config.js';
+import { runTagManagerCli, type TagManagerCliDeps } from './tag-manager-cli.js';
+import { DRAFT_DESCRIPTION } from './tag-manager-client.js';
+import type { Entity } from './tag-manager-check.js';
+import { TAG_MANAGER_CONFIG_FILE } from './tag-manager-config.js';
 
 export const CUSTOMER_ID = '1234567890';
 export const MANAGER_ID = '9876543210';
 export const CLIENT_EMAIL = 'jars-ads-reader@jars-ads-123456.iam.gserviceaccount.com';
 export const ACCESS_TOKEN = 'zq8-access-token-not-google-shaped-7c1e5b2d4096aa';
+/** The tokens the Tag Manager scopes get: of other values, so that the stand-in can tell whose token a request carries. */
+export const READ_TOKEN = 'vw4-read-token-not-google-shaped-91d0c2e7f3ab55';
+export const EDIT_TOKEN = 'kp6-edit-token-not-google-shaped-5f8e03b6a2cd17';
 export const FOREIGN_TOKEN = 'ya29.ForeignTokenFromElsewhere0123456789abcdefABC';
 export const DB_SECRET = 'mongodb+srv://admin:HUNTER2-database-password@cluster.example.net/accounting';
 /** 2026-11-22 09:00 in Vilnius (UTC+2 in November). */
@@ -52,7 +59,7 @@ export const RAW_KEY = Buffer.from(serviceAccountJson(), 'utf8').toString('base6
 /** The lines of the PEM's body: a key quoted in part must be caught too. */
 export const PEM_LINES = PRIVATE_KEY.split('\n').filter((line) => line.length >= 16 && !line.startsWith('-----'));
 
-export const SECRETS = [ACCESS_TOKEN, FOREIGN_TOKEN, DB_SECRET, RAW_KEY, ...PEM_LINES];
+export const SECRETS = [ACCESS_TOKEN, READ_TOKEN, EDIT_TOKEN, FOREIGN_TOKEN, DB_SECRET, RAW_KEY, ...PEM_LINES];
 
 export function envText(extra = ''): string {
   return `MONGODB_URI=${DB_SECRET}\nGOOGLE_ADS_SERVICE_ACCOUNT_KEY=${RAW_KEY}\nGOOGLE_ADS_CUSTOMER_ID=123-456-7890\n${extra}`;
@@ -119,7 +126,16 @@ export function adsFailure(status: number, rpcStatus: string, kind: string, valu
   };
 }
 
-/** Whether an assertion is one the CLI should send: signed by the key, for this account and scope, good for an hour. */
+/** The access an assertion asks for, by its scope; null for a scope that is none of them. */
+export function accessOf(assertion: string): Access | null {
+  const claims = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString('utf8') || '{}') as Record<string, unknown>;
+  return (Object.keys(SCOPES) as Access[]).find((access) => SCOPES[access] === claims.scope) ?? null;
+}
+
+/** The token the stand-in issues for each access. */
+const TOKEN_OF: Readonly<Record<Access, string>> = { ads: ACCESS_TOKEN, tagManagerRead: READ_TOKEN, tagManagerEdit: EDIT_TOKEN };
+
+/** Whether an assertion is one the CLIs should send: signed by the key, for this service account and one of the pinned scopes, good for an hour. */
 export function assertionIsValid(assertion: string): boolean {
   const [header, claims, signature] = assertion.split('.');
   if (header === undefined || claims === undefined || signature === undefined) return false;
@@ -128,7 +144,7 @@ export function assertionIsValid(assertion: string): boolean {
   return (
     verified &&
     decoded.iss === CLIENT_EMAIL &&
-    decoded.scope === ADS_SCOPE &&
+    accessOf(assertion) !== null &&
     decoded.aud === TOKEN_URL &&
     decoded.iat === Math.floor(NOW.getTime() / 1000) &&
     decoded.exp === Math.floor(NOW.getTime() / 1000) + 3600
@@ -397,10 +413,11 @@ export function answerFor(query: string, pageToken: string | null): { results: u
 export const standardGoogle: Handler = (request, response) => {
   if (isToken(request) && request.method === 'POST') {
     const form = new URLSearchParams(request.body);
-    if (form.get('grant_type') !== 'urn:ietf:params:oauth:grant-type:jwt-bearer' || !assertionIsValid(form.get('assertion') ?? '')) {
+    const assertion = form.get('assertion') ?? '';
+    if (form.get('grant_type') !== 'urn:ietf:params:oauth:grant-type:jwt-bearer' || !assertionIsValid(assertion)) {
       return sendJson(response, 400, { error: 'invalid_grant', error_description: 'Invalid JWT Signature.' });
     }
-    return sendJson(response, 200, { access_token: ACCESS_TOKEN, expires_in: 3599, token_type: 'Bearer' });
+    return sendJson(response, 200, { access_token: TOKEN_OF[accessOf(assertion)!], expires_in: 3599, token_type: 'Bearer' });
   }
   if (!isAds(request)) return sendJson(response, 404, { error: { code: 404, message: 'Not found', status: 'NOT_FOUND' } });
   if (request.headers.authorization !== `Bearer ${ACCESS_TOKEN}`) {
@@ -590,18 +607,34 @@ export interface ExecuteOptions extends Partial<CliDeps> {
  * its env file and its other files. Every path the CLI read is pushed to `read`.
  */
 export async function execute(standIn: StandIn, args: string[], overrides: ExecuteOptions = {}, read: string[] = []): Promise<Result> {
+  const { env = envText(), config = configText(), elsewhere = {}, files = { [SPEC_FILE]: specText(), [CONVERSIONS_FILE]: conversionsText() }, ...rest } = overrides;
+  return runInMemory({ env, config, configFile: CONFIG_FILE, elsewhere, files }, read, (deps) =>
+    runCli({ args, ...deps, fetchImpl: fetch, adsBase: standIn.baseUrl, tokenUrl: standIn.tokenUrl, timeoutMs: 2000, ...rest }),
+  );
+}
+
+interface Repository {
+  readonly env: string | null;
+  readonly config: string | null;
+  readonly configFile: string;
+  readonly elsewhere: Record<string, string>;
+  readonly files: Record<string, string>;
+}
+
+type InMemory = Pick<CliDeps, 'out' | 'err' | 'now' | 'readText' | 'repoRoot' | 'envFileOverride' | 'gitCommonDir'>;
+
+/** A command run in a repository held in memory, with all it printed and what it rejected with. */
+async function runInMemory(repository: Repository, read: string[], run: (deps: InMemory) => Promise<number>): Promise<Result> {
   const out: string[] = [];
   const err: string[] = [];
   let code = -1;
   let thrown: unknown = null;
-  const { env = envText(), config = configText(), elsewhere = {}, files = { [SPEC_FILE]: specText(), [CONVERSIONS_FILE]: conversionsText() }, ...rest } = overrides;
-  const inRepo = new Map(Object.entries(files).map(([path, text]) => [`${REPO_ROOT}/${path}`, text]));
-  if (config !== null) inRepo.set(`${REPO_ROOT}/${CONFIG_FILE}`, config);
-  if (env !== null) inRepo.set(ENV_PATH, env);
-  for (const [path, text] of Object.entries(elsewhere)) inRepo.set(path, text);
+  const inRepo = new Map(Object.entries(repository.files).map(([path, text]) => [`${REPO_ROOT}/${path}`, text]));
+  if (repository.config !== null) inRepo.set(`${REPO_ROOT}/${repository.configFile}`, repository.config);
+  if (repository.env !== null) inRepo.set(ENV_PATH, repository.env);
+  for (const [path, text] of Object.entries(repository.elsewhere)) inRepo.set(path, text);
   try {
-    code = await runCli({
-      args,
+    code = await run({
       out: (text) => out.push(text),
       err: (text) => err.push(text),
       now: () => NOW,
@@ -612,16 +645,208 @@ export async function execute(standIn: StandIn, args: string[], overrides: Execu
       repoRoot: REPO_ROOT,
       envFileOverride: () => undefined,
       gitCommonDir: () => null,
-      fetchImpl: fetch,
-      adsBase: standIn.baseUrl,
-      tokenUrl: standIn.tokenUrl,
-      timeoutMs: 2000,
-      ...rest,
     });
   } catch (error) {
     thrown = error;
   }
   return { code, stdout: out.join('\n'), stderr: err.join('\n'), thrown };
+}
+
+// --- Tag Manager ---------------------------------------------------------------------
+
+export const CONTAINER_ID = 'GTM-TEST123';
+export const WORKSPACE = 'CLI drafts';
+const TAG_MANAGER_PREFIX = '/tagmanager/v2/';
+export const CONTAINER_PATH = 'accounts/6001/containers/7001';
+export const DRAFT_PATH = `${CONTAINER_PATH}/workspaces/9`;
+export const CHANGE_FILE = 'marketing/tag-manager/leads.json';
+export const isTagManager = (request: Recorded): boolean => request.path.startsWith(TAG_MANAGER_PREFIX);
+/** A request's path under the API's base, query included: `accounts/…`. */
+export const apiPath = (request: Recorded): string => request.url.slice(TAG_MANAGER_PREFIX.length);
+
+/** The test repository's Tag Manager config; `overrides` replace its fields, and a field set to undefined is left out. */
+export function tagManagerConfigText(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ note: 'The test repository.', container: CONTAINER_ID, workspace: WORKSPACE, changeDir: 'marketing/tag-manager', envFile: '.env', envFileVariable: 'TEST_ENV_FILE', ...overrides });
+}
+
+/** A change file that asks for one of each thing it may; `overrides` replace its top-level fields. */
+export function changeText(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    note: 'A test change.',
+    variables: [{ name: 'DLV - plan', dataLayer: 'lead.plan' }],
+    triggers: [
+      { name: 'CE generate_lead', customEvent: 'generate_lead' },
+      { name: 'CE add_to_cart', customEvent: 'add_to_cart' },
+    ],
+    copies: [{ name: 'GA4 add_to_cart', copyOf: 'GA4 view_cart', event: 'add_to_cart', triggers: ['CE add_to_cart'] }],
+    changes: [{ tag: 'GA4 generate_lead', addTriggers: ['CE generate_lead'], addParameters: { form_id: '{{DLV - form_id}}' } }],
+    deleteUniversalAnalytics: ['UA pageview'],
+    ...overrides,
+  });
+}
+
+const template = (key: string, value: string) => ({ type: 'template', key, value });
+export const eventFilter = (event: string) => [{ type: 'equals', parameter: [template('arg0', '{{_event}}'), template('arg1', event)] }];
+export const itemsRow = { type: 'map', map: [template('parameter', 'items'), template('parameterValue', '{{items}}')] };
+
+export interface Held {
+  tags: Entity[];
+  triggers: Entity[];
+  variables: Entity[];
+}
+
+/** What the test container's published version holds, without where it is kept. */
+export function containerContents(): Held {
+  return structuredClone<Held>({
+    tags: [
+      {
+        name: 'GA4 view_cart',
+        type: 'gaawe',
+        tagId: '73',
+        firingTriggerId: ['70'],
+        blockingTriggerId: ['71'],
+        tagFiringOption: 'oncePerEvent',
+        monitoringMetadata: { type: 'map' },
+        parameter: [template('eventName', 'view_cart'), template('measurementIdOverride', 'G-TEST'), { type: 'list', key: 'eventSettingsTable', list: [itemsRow] }],
+      },
+      // Fires on a trigger of the site and on All Pages, which is built in and in no list.
+      { name: 'GA4 generate_lead', type: 'gaawe', tagId: '49', firingTriggerId: ['48', '2147479553'], notes: 'kept', parameter: [template('eventName', 'generate_lead'), template('measurementIdOverride', 'G-TEST')] },
+      { name: 'UA pageview', type: 'ua', tagId: '23', firingTriggerId: ['48'], paused: true },
+      { name: 'A script', type: 'html', tagId: '45', firingTriggerId: ['48'], parameter: [template('html', '<script>go()</script>')] },
+    ],
+    triggers: [
+      { name: 'view_cart', type: 'customEvent', triggerId: '70', customEventFilter: eventFilter('view_cart') },
+      { name: 'Staff', type: 'customEvent', triggerId: '71', customEventFilter: eventFilter('.*'), filter: [{ type: 'equals' }] },
+      { name: 'Form sent', type: 'customEvent', triggerId: '48', customEventFilter: eventFilter('form_sent') },
+    ],
+    variables: [
+      { name: 'DLV - form_id', type: 'v', variableId: '20', parameter: [template('name', 'form_id')] },
+      { name: 'A function', type: 'jsm', variableId: '21', parameter: [template('javascript', 'function() { return 1; }')] },
+    ],
+  });
+}
+
+export interface TagManagerOptions {
+  /** Our draft is there from the start, as a copy of the published version. */
+  readonly draft?: boolean;
+  /** What the draft holds is changed as it is made or at the start: somebody's edit. */
+  readonly edit?: (held: Held) => void;
+  /** Other workspaces besides the Default one. */
+  readonly workspaces?: ReadonlyArray<Record<string, unknown>>;
+  /** The newest version's number; the published one is 43. */
+  readonly newest?: string;
+}
+
+export interface TagManager {
+  readonly handler: Handler;
+  /** The published version. */
+  readonly live: Held;
+  /** Our draft's contents, or null before it is made. */
+  draft(): Held | null;
+}
+
+const ID_FIELDS = { tags: 'tagId', triggers: 'triggerId', variables: 'variableId' } as const;
+
+/**
+ * A Tag Manager that holds what it is sent. It answers the token of each scope
+ * as Google does: the Ads token gets nothing here, a report's token cannot
+ * write. A draft's copies have other paths and fingerprints than the published
+ * version's, a PUT without the stored fingerprint is refused, and a deletion is
+ * answered with no body.
+ */
+export function tagManagerGoogle(options: TagManagerOptions = {}): TagManager {
+  const live = containerContents();
+  let held: Held | null = null;
+  let next = 100;
+  const stamp = (contents: Held, path: string, fingerprint: string): Held =>
+    Object.fromEntries(
+      (Object.keys(ID_FIELDS) as Array<keyof Held>).map((kind) => [
+        kind,
+        contents[kind].map((entity) => ({ ...structuredClone(entity), accountId: '6001', containerId: '7001', path: `${path}/${kind}/${String(entity[ID_FIELDS[kind]])}`, fingerprint: `${fingerprint}${String(entity[ID_FIELDS[kind]])}` })),
+      ]),
+    ) as unknown as Held;
+  const makeDraft = (): void => {
+    const contents = structuredClone(live);
+    options.edit?.(contents);
+    held = stamp(contents, DRAFT_PATH, '9');
+  };
+  if (options.draft === true) makeDraft();
+  const gone = (response: http.ServerResponse, status: number, message: string, reason: string): void =>
+    sendJson(response, status, { error: { code: status, message, errors: [{ message, domain: 'global', reason }] } });
+
+  const handler: Handler = (request, response) => {
+    if (!isTagManager(request)) return standardGoogle(request, response);
+    const bearer = request.headers.authorization;
+    if (bearer !== `Bearer ${READ_TOKEN}` && bearer !== `Bearer ${EDIT_TOKEN}`) return gone(response, 401, 'Request had invalid authentication credentials.', 'authError');
+    if (request.method !== 'GET' && bearer !== `Bearer ${EDIT_TOKEN}`) return gone(response, 403, 'Request had insufficient authentication scopes.', 'insufficientPermissions');
+    const path = apiPath(request).split('?')[0]!;
+    const query = new URLSearchParams(request.url.split('?')[1] ?? '');
+    const body = (request.body === '' ? {} : JSON.parse(request.body)) as Record<string, unknown>;
+
+    if (request.method === 'GET') {
+      if (path === 'accounts/containers:lookup' && query.get('tagId') === CONTAINER_ID) return sendJson(response, 200, { path: CONTAINER_PATH, publicId: CONTAINER_ID, name: 'example.com' });
+      if (path === `${CONTAINER_PATH}/versions:live`) {
+        const version = stamp(live, `${CONTAINER_PATH}/versions/43`, '1');
+        return sendJson(response, 200, { containerVersionId: '43', tag: version.tags, trigger: version.triggers, variable: version.variables });
+      }
+      if (path === `${CONTAINER_PATH}/version_headers:latest`) return sendJson(response, 200, { containerVersionId: options.newest ?? '43' });
+      if (path === `${CONTAINER_PATH}/workspaces`) {
+        const ours = held === null ? [] : [{ name: WORKSPACE, path: DRAFT_PATH, description: DRAFT_DESCRIPTION }];
+        // Two pages, as a list may be.
+        if (query.get('pageToken') !== 'page-2') return sendJson(response, 200, { workspace: [{ name: 'Default Workspace', path: `${CONTAINER_PATH}/workspaces/3` }], nextPageToken: 'page-2' });
+        return sendJson(response, 200, { workspace: [...(options.workspaces ?? []), ...ours] });
+      }
+      const listed = /^(.*\/workspaces\/(\d+))\/(tags|triggers|variables)$/.exec(path);
+      const contents = listed?.[2] === '9' ? held : listed?.[2] === '3' ? stamp(live, listed[1]!, '3') : null;
+      if (listed !== null && contents !== null) {
+        const kind = listed[3] as keyof Held;
+        return sendJson(response, 200, contents[kind].length === 0 ? {} : { [kind.slice(0, -1)]: contents[kind] });
+      }
+      return gone(response, 404, 'Not found or permission denied.', 'notFound');
+    }
+
+    if (request.method === 'POST' && path === `${CONTAINER_PATH}/workspaces`) {
+      makeDraft();
+      return sendJson(response, 200, { ...body, path: DRAFT_PATH, workspaceId: '9' });
+    }
+    if (held === null) return gone(response, 404, 'Not found or permission denied.', 'notFound');
+    const collection = /\/workspaces\/9\/(tags|triggers|variables)$/.exec(path)?.[1] as keyof Held | undefined;
+    if (request.method === 'POST' && collection !== undefined) {
+      const id = String((next += 1));
+      const made = { ...body, [ID_FIELDS[collection]]: id, path: `${path}/${id}`, fingerprint: `9${id}` } as unknown as Entity;
+      held[collection].push(made);
+      return sendJson(response, 200, made);
+    }
+    const id = /\/workspaces\/9\/tags\/(\d+)$/.exec(path)?.[1];
+    const tag = held.tags.find((item) => item.tagId === id);
+    if (tag === undefined) return gone(response, 404, 'Not found or permission denied.', 'notFound');
+    if (request.method === 'PUT') {
+      if (query.get('fingerprint') !== tag.fingerprint) return gone(response, 412, 'The fingerprint does not match.', 'conditionNotMet');
+      held.tags = held.tags.map((item) => (item === tag ? ({ ...body, fingerprint: `99${id}` } as unknown as Entity) : item));
+      return sendJson(response, 200, body);
+    }
+    if (request.method === 'DELETE') {
+      held.tags = held.tags.filter((item) => item !== tag);
+      return void response.writeHead(204).end();
+    }
+    return gone(response, 404, 'Not found or permission denied.', 'notFound');
+  };
+  return { handler, live, draft: () => held };
+}
+
+export interface TagManagerExecuteOptions extends Partial<TagManagerCliDeps> {
+  readonly env?: string | null;
+  readonly config?: string | null;
+  readonly elsewhere?: Record<string, string>;
+  readonly files?: Record<string, string>;
+}
+
+/** The Tag Manager CLI run against the stand-in, in a repository held in memory, as `execute` runs the Ads CLI. */
+export async function executeTagManager(standIn: StandIn, args: string[], overrides: TagManagerExecuteOptions = {}, read: string[] = []): Promise<Result> {
+  const { env = envText(), config = tagManagerConfigText(), elsewhere = {}, files = { [CHANGE_FILE]: changeText() }, ...rest } = overrides;
+  return runInMemory({ env, config, configFile: TAG_MANAGER_CONFIG_FILE, elsewhere, files }, read, (deps) =>
+    runTagManagerCli({ args, ...deps, fetchImpl: fetch, tagManagerBase: `${standIn.baseUrl}/tagmanager/v2`, tokenUrl: standIn.tokenUrl, timeoutMs: 2000, ...rest }),
+  );
 }
 
 /** The strings that mean a secret reached somewhere: each whole, and its first 8 characters (a prefix is a leak too). */

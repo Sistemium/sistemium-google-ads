@@ -1,9 +1,9 @@
 import { GoogleAdsCliError } from './errors.js';
 
 /**
- * The one way the Google Ads CLI sends a request, and how what comes back is
- * read. Both callers (the token exchange and the Ads API) go through here, so
- * the rules below hold for every request:
+ * The one way this package sends a request, and how what comes back is read.
+ * The three callers (the token exchange, the Ads API and the Tag Manager API)
+ * go through here, so the rules below hold for every request:
  *
  * - **No redirect is followed**, so a credential cannot be forwarded anywhere.
  * - **A body is parsed and only named fields are read.** A body that is not
@@ -11,8 +11,8 @@ import { GoogleAdsCliError } from './errors.js';
  *   start of the body.
  * - **A failed fetch is reported by its class**, `TimeoutError` or the socket's
  *   error code, and the original is dropped: no `cause`.
- * - **One attempt.** Every call this CLI makes only reads, but a retry is
- *   still a second request nobody asked for.
+ * - **One attempt.** A retry is a second request nobody asked for, and a change
+ *   sent twice may be made twice.
  */
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -42,8 +42,10 @@ export interface Exchange {
 /**
  * `init` sent once to `url`; the answer parsed as a JSON object, whatever its
  * status. `who` names the other side in a message ("Google's token endpoint").
+ * With `emptyIsFine` a success with no body at all is an empty object: what Tag
+ * Manager answers a deletion with.
  */
-export async function exchange(fetchImpl: typeof fetch, url: string, init: RequestInit, who: string, timeoutMs: number): Promise<Exchange> {
+export async function exchange(fetchImpl: typeof fetch, url: string, init: RequestInit, who: string, timeoutMs: number, emptyIsFine = false): Promise<Exchange> {
   let status: number;
   let text: string;
   try {
@@ -56,6 +58,7 @@ export async function exchange(fetchImpl: typeof fetch, url: string, init: Reque
   if (status >= 300 && status < 400) {
     throw new GoogleAdsCliError('GOOGLE_REDIRECT', `${who} answered HTTP ${status} with a redirect, which is not followed.`);
   }
+  if (emptyIsFine && status < 300 && text === '') return { status, json: {} };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

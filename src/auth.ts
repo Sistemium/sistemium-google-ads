@@ -4,20 +4,40 @@ import { DEFAULT_TIMEOUT_MS, asString, exchange } from './http.js';
 import { foreignText, type Redactor } from './redact.js';
 
 /**
- * An access token for the Google Ads API, from the service account's key.
+ * An access token for the Google Ads API or the Tag Manager API, from the
+ * service account's key.
  *
  * No client library: a service-account token is one signed JWT exchanged at one
- * endpoint (RFC 7523), as `lib/search-console-sitemap.ts` does for Search
- * Console. The private key never leaves the process; only the signature made
- * with it does, in the body of one POST to Google's token endpoint, and the
- * access token that comes back is taught to the redactor before anything else
- * reads it. Both live in memory only, for one run.
+ * endpoint (RFC 7523). The private key never leaves the process; only the
+ * signature made with it does, in the body of one POST to Google's token
+ * endpoint, and the access token that comes back is taught to the redactor
+ * before anything else reads it. Both live in memory only, for one run, and
+ * the token leaves this file only as the one `Authorization` header.
  */
 
 /** Pinned. Tests pass another; the CLI's entry cannot, or the signed assertion could be sent to any host. */
 export const TOKEN_URL = 'https://oauth2.googleapis.com/token';
-/** The one scope the Google Ads API has. What the token may DO is the service account's access level in the account. */
-export const ADS_SCOPE = 'https://www.googleapis.com/auth/adwords';
+
+/**
+ * What a token may be asked for: a closed choice, so that the Ads command can
+ * never get a Tag Manager token, or the other way round, and no command can ask
+ * for anything else.
+ *
+ * - `ads`: the one scope the Google Ads API has. What the token may DO is the
+ *   service account's access level in the account.
+ * - `tagManagerRead`: reports and dry runs.
+ * - `tagManagerEdit`: an `--apply`, which edits a draft. The scopes that make a
+ *   version, publish, delete a container or touch users and accounts are not
+ *   here, so whatever rights the container gives the service account, the token
+ *   carries none of those.
+ */
+export const SCOPES = {
+  ads: 'https://www.googleapis.com/auth/adwords',
+  tagManagerRead: 'https://www.googleapis.com/auth/tagmanager.readonly',
+  tagManagerEdit: 'https://www.googleapis.com/auth/tagmanager.readonly https://www.googleapis.com/auth/tagmanager.edit.containers',
+} as const;
+
+export type Access = keyof typeof SCOPES;
 
 const ERROR_CODE = /^[a-z_]{3,40}$/;
 const MAX_MESSAGE_CHARS = 300;
@@ -28,8 +48,9 @@ export interface ServiceAccountKey {
   readonly privateKey: string;
 }
 
-export interface TokenSourceOptions {
+export interface TokenSourceOptions<A extends Access> {
   readonly key: ServiceAccountKey;
+  readonly access: A;
   readonly redactor: Redactor;
   readonly now: () => Date;
   readonly fetchImpl: typeof fetch;
@@ -39,12 +60,12 @@ export interface TokenSourceOptions {
 }
 
 /** The RFC 7523 assertion Google exchanges for an access token. */
-export function signAssertion(key: ServiceAccountKey, now: Date, audience: string): string {
+export function signAssertion(key: ServiceAccountKey, access: Access, now: Date, audience: string): string {
   const iat = Math.floor(now.getTime() / 1000);
   const encode = (value: object): string => Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
   const header = encode({ alg: 'RS256', typ: 'JWT' });
   // Google refuses an assertion whose `exp` is more than an hour after `iat`.
-  const claims = encode({ iss: key.clientEmail, scope: ADS_SCOPE, aud: audience, iat, exp: iat + 3600 });
+  const claims = encode({ iss: key.clientEmail, scope: SCOPES[access], aud: audience, iat, exp: iat + 3600 });
   const signature = createSign('RSA-SHA256').update(`${header}.${claims}`).sign(key.privateKey).toString('base64url');
   return `${header}.${claims}.${signature}`;
 }
@@ -55,25 +76,29 @@ function hintFor(code: string | null): string | null {
   return null;
 }
 
-export class TokenSource {
-  private readonly options: TokenSourceOptions;
+/** The token of one run, for one access. A client takes the source of its own API's access and no other's. */
+export class TokenSource<A extends Access> {
+  readonly access: A;
+  private readonly options: TokenSourceOptions<A>;
   private token: Promise<string> | null = null;
 
-  constructor(options: TokenSourceOptions) {
+  constructor(options: TokenSourceOptions<A>) {
+    this.access = options.access;
     this.options = options;
     options.redactor.addSecret(options.key.privateKey);
   }
 
-  /** One token per run: it is good for an hour, and a run takes seconds. */
-  accessToken(): Promise<string> {
+  /** The one header the token travels in. One token per run: it is good for an hour, and a run takes seconds. */
+  async authorization(): Promise<{ readonly Authorization: string }> {
     this.token ??= this.fetchToken();
-    return this.token;
+    const token = await this.token;
+    return { Authorization: `Bearer ${token}` };
   }
 
   private async fetchToken(): Promise<string> {
     const { key, redactor, now, fetchImpl } = this.options;
     const url = this.options.tokenUrl ?? TOKEN_URL;
-    const assertion = signAssertion(key, now(), TOKEN_URL);
+    const assertion = signAssertion(key, this.options.access, now(), TOKEN_URL);
     redactor.addSecret(assertion);
     const { status, json } = await exchange(
       fetchImpl,
