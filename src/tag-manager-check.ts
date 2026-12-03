@@ -51,7 +51,6 @@ export const NEW_NAME = /^(?!\s)[^{}<>\u0000-\u001f\u007f-\u009f]{1,120}(?<!\s)$
 export const COPIED_FIELDS = ['tagFiringOption', 'consentSettings', 'monitoringMetadata', 'monitoringMetadataTagNameKey', 'blockingTriggerId', 'priority', 'liveOnly'] as const;
 
 const ID = /^\d{1,20}$/;
-const CONTAINER_PATH = /^accounts\/\d{1,20}\/containers\/\d{1,20}$/;
 const DRAFT_PATH = /^accounts\/\d{1,20}\/containers\/\d{1,20}\/workspaces\/\d{1,20}$/;
 
 /** A tag, a trigger or a variable, whole, as Tag Manager sent it. */
@@ -200,7 +199,7 @@ function checkChangedTag(body: Json, tag: Entity, draft: Draft): void {
 }
 
 export function checkWrite(write: Write, draft: Draft): void {
-  if (!CONTAINER_PATH.test(draft.container) || !DRAFT_PATH.test(draft.path) || !draft.path.startsWith(`${draft.container}/workspaces/`)) refuse('A change goes to a draft outside the container.');
+  if (!DRAFT_PATH.test(draft.path) || !draft.path.startsWith(`${draft.container}/workspaces/`)) refuse('A change goes to a draft outside the container.');
   if (write.method === 'POST') {
     if (write.fingerprint !== null || write.body === null) refuse('A change creates something without a body.');
     if (write.path === `${draft.path}/variables`) return checkVariable(write.body);

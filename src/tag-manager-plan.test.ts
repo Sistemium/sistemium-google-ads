@@ -107,7 +107,13 @@ describe('parseChangeSpec', () => {
   });
 
   it('refuses what is not one JSON object of a file\'s size', () => {
-    for (const text of ['{', '[]', 'KEY=value', JSON.stringify({ note: 'x'.repeat(200_000) })]) expect(refusal(() => parseChangeSpec(text)).code).toBe('SPEC_INVALID');
+    for (const text of ['{', '[]', 'KEY=value', JSON.stringify({ note: 'x'.repeat(2000) })]) expect(refusal(() => parseChangeSpec(text)).code).toBe('SPEC_INVALID');
+    expect(refusal(() => parseChangeSpec(changeText() + ' '.repeat(100_000))).message).toBe('The file is too long.');
+  });
+
+  it('refuses a file that asks for what it may and for something else besides', () => {
+    expect(refusal(() => spec({ html: '<script>' })).message).toContain('The file has a field that is not one of');
+    expect(() => spec({})).not.toThrow();
   });
 
   it('quotes no value it refuses', () => {
@@ -150,6 +156,15 @@ describe('the plan', () => {
     refused({ variables: [{ name: 'DLV - form_id', dataLayer: 'x' }] }, 'exists and reads something else');
     const copy = { copies: [{ name: 'GA4 generate_lead', copyOf: 'GA4 view_cart', event: 'generate_lead', triggers: ['Form sent'] }] };
     refused(copy, 'The tag "GA4 generate_lead" exists and is set up differently.');
+    // A copy that is there is the one asked for only with the conditions it does not fire under.
+    const made = { copies: [{ name: 'GA4 copy', copyOf: 'GA4 view_cart', event: 'view_cart', triggers: ['Form sent'] }] };
+    const there = (overrides: Record<string, unknown>) => (held: ReturnType<typeof containerContents>) => void held.tags.push({ ...held.tags[0]!, name: 'GA4 copy', tagId: '80', firingTriggerId: ['48'], ...overrides });
+    const contents = state();
+    there({})(contents);
+    expect(planOf(alone(made), contents).operations).toEqual([]);
+    refused(made, 'set up differently', there({ blockingTriggerId: [] }));
+    refused(made, 'set up differently', there({ firingTriggerId: ['48', '70'] }));
+    refused(made, 'set up differently', there({ type: 'html' }));
   });
 
   it('copies no tag whose copy would do something else', () => {
